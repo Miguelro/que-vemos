@@ -56,8 +56,8 @@ a{color:var(--acc)}
   <div id="needKey" class="warn hide">Falta tu clave de TMDB. Ponla en <a href="#ajustes">Ajustes</a> y marca tus plataformas.</div>
   <div class="modes" role="group" aria-label="Modo">
     <button data-m="genre" aria-pressed="true">Por género</button>
-    <button data-m="loved" aria-pressed="false">Parecidas</button>
-    <button data-m="wl" aria-pressed="false">Mi watchlist</button>
+    <button data-m="new" aria-pressed="false">Estrenos recientes</button>
+    <button data-m="wl" aria-pressed="false">Mis pendientes</button>
   </div>
   <div id="todayWrap">
     <div class="chips" id="today" aria-label="Géneros de hoy"></div>
@@ -330,14 +330,27 @@ async function poolByGenre(){
   const res=await Promise.all(pages.map(pg=>pg===1?first:api('/discover/movie',{...p,page:pg})));
   return res.flatMap(r=>r.results);
 }
-async function poolByLoved(){
-  const seeds=shuffle([...C.loved.map(l=>({tid:l.id})),...lbFavs()]).slice(0,3);
-  if(!seeds.length)throw new Error('Importa tus puntuaciones de Letterboxd o añade alguna favorita en Ajustes');
-  $('#status').textContent='Buscando a partir de tus favoritas…';
+async function poolByRecs(){
+  const seeds=shuffle([...C.loved.map(l=>({tid:l.id})),...lbFavs()]).slice(0,5);
+  if(!seeds.length)return [];
+  $('#status').textContent='Buscando parecidas a tus favoritas…';
   const ids=(await Promise.all(seeds.map(s=>resolveTid(s).catch(()=>null)))).filter(Boolean);save();
   const res=await Promise.all(ids.map(id=>api(`/movie/${id}/recommendations`).catch(()=>({results:[]}))));
   const fav=new Set([...C.loved.map(l=>l.id),...lbFavs().map(f=>f.tid).filter(Boolean)]);
-  return res.flatMap(r=>r.results).filter(m=>!fav.has(m.id)&&m.vote_average>=+C.minR&&m.vote_count>=+C.minV);
+  const gs=today.size?[...today]:C.fav;
+  return res.flatMap(r=>r.results).filter(m=>!fav.has(m.id)&&m.vote_average>=+C.minR&&m.vote_count>=+C.minV&&(!gs.length||(m.genre_ids||[]).some(g=>gs.includes(g))));
+}
+const ymd=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+async function poolRecent(){
+  const now=new Date(),from=new Date(now);from.setFullYear(now.getFullYear()-1);
+  const p={watch_region:'ES',with_watch_providers:provIds().join('|'),with_watch_monetization_types:'flatrate',
+    with_genres:[...today].join('|'),without_genres:C.ban.join(','),'vote_average.gte':Math.max(+C.minR,6.5),'vote_count.gte':100,
+    'primary_release_date.gte':ymd(from),'primary_release_date.lte':ymd(now),
+    'with_runtime.lte':C.maxT!=='0'?C.maxT:'',include_adult:false,sort_by:'popularity.desc'};
+  const first=await api('/discover/movie',{...p,page:1});
+  const tp=Math.min(first.total_pages||1,3);
+  const res=await Promise.all([...Array(tp).keys()].map(i=>i===0?first:api('/discover/movie',{...p,page:i+1})));
+  return res.flatMap(r=>r.results);
 }
 
 function check(d,genreFilter){
@@ -353,14 +366,14 @@ function check(d,genreFilter){
 }
 const details=id=>api('/movie/'+id,{append_to_response:'watch/providers'}).catch(()=>null);
 
-async function fromPool(pool){
+async function fromPool(pool,n=3,tag=''){
   const seen=new Set(),list=[];
   for(const m of pool)if(okBase(m)&&!seen.has(m.id)){seen.add(m.id);list.push(m)}
   shuffle(list);
   const out=[];
-  for(let i=0;i<list.length&&out.length<3&&i<30;i+=6){
+  for(let i=0;i<list.length&&out.length<n&&i<30;i+=6){
     $('#status').textContent=`Comprobando disponibilidad… (${Math.min(i+6,list.length)} revisadas)`;
-    for(const d of await Promise.all(list.slice(i,i+6).map(m=>details(m.id)))){const o=check(d);if(o&&out.length<3)out.push(o)}
+    for(const d of await Promise.all(list.slice(i,i+6).map(m=>details(m.id)))){const o=check(d);if(o&&out.length<n){o.tag=tag;out.push(o)}}
   }
   return out;
 }
@@ -374,7 +387,7 @@ async function fromWatchlist(){
       const id=await resolveTid(w).catch(()=>null);
       return id&&!skip.has(id)&&!C.seen.includes(id)?details(id):null;
     }));
-    for(const d of ds){const o=check(d,true);if(o&&out.length<3){o.wl=true;out.push(o)}}
+    for(const d of ds){const o=check(d,true);if(o&&out.length<3){o.tag='wl';out.push(o)}}
   }
   save();
   return out;
@@ -386,7 +399,14 @@ async function suggest(){
   if(!provIds().length){$('#status').textContent='Marca al menos una plataforma en Ajustes';return}
   busy=true;$('#suggest').disabled=true;$('#status').textContent='Buscando en tus plataformas…';
   try{
-    const out=mode==='wl'?await fromWatchlist():await fromPool(mode==='genre'?await poolByGenre():await poolByLoved());
+    let out;
+    if(mode==='wl')out=await fromWatchlist();
+    else if(mode==='new')out=await fromPool(await poolRecent());
+    else{
+      out=await fromPool(await poolByRecs().catch(()=>[]),3,'rec');
+      out.forEach(o=>skip.add(o.d.id));
+      if(out.length<3)out=out.concat(await fromPool(await poolByGenre(),3-out.length));
+    }
     out.forEach(o=>skip.add(o.d.id));
     renderTickets(out);$('#status').textContent='';
   }catch(e){$('#status').textContent=e.message}
@@ -396,8 +416,8 @@ async function suggest(){
 let shown=[];
 function renderTickets(list){
   shown=list;
-  if(!list.length){$('#tickets').innerHTML=`<div class="empty">${mode==='wl'?'Ahora mismo no encuentro nada de tu watchlist en tus plataformas con estos filtros. Prueba sin géneros marcados o quita el límite de duración.':'No he encontrado nada que cumpla todo. Prueba con otro género, baja la nota mínima o quita el límite de duración.'}</div>`;return}
-  $('#tickets').innerHTML=list.map(({d,fl,link,wl},i)=>{
+  if(!list.length){$('#tickets').innerHTML=`<div class="empty">${mode==='wl'?'Ahora mismo no encuentro nada de tus pendientes en tus plataformas con estos filtros. Prueba sin géneros marcados o quita el límite de duración.':mode==='new'?'No hay estrenos del último año con buena nota en tus plataformas para este género. Prueba sin géneros marcados.':'No he encontrado nada que cumpla todo. Prueba con otro género, baja la nota mínima o quita el límite de duración.'}</div>`;return}
+  $('#tickets').innerHTML=list.map(({d,fl,link,tag},i)=>{
     const y=(d.release_date||'').slice(0,4);
     const dur=d.runtime?`${Math.floor(d.runtime/60)} h ${d.runtime%60} min`:'';
     const img=d.poster_path?`<img src="https://image.tmdb.org/t/p/w342${esc(d.poster_path)}" alt="Póster de ${esc(d.title)}" loading="lazy">`:'<div class="noimg"></div>';
@@ -407,7 +427,7 @@ function renderTickets(list){
       <div class="meta">${esc([y,dur,'★ '+(d.vote_average||0).toFixed(1)].filter(Boolean).join(' · '))}</div>
       <div class="meta">${esc((d.genres||[]).map(g=>g.name).join(', '))}</div>
       <p class="ov">${esc(d.overview||'Sin sinopsis en español.')}</p></div>
-      <div class="stub">${wl?'<span class="pl wl">En tu watchlist</span>':''}${fl.map(p=>`<span class="pl">${esc(p.provider_name)}</span>`).join('')}
+      <div class="stub">${tag==='wl'?'<span class="pl wl">En tus pendientes</span>':tag==='rec'?'<span class="pl wl">Como tus favoritas</span>':''}${fl.map(p=>`<span class="pl">${esc(p.provider_name)}</span>`).join('')}
       <div class="acts"><a href="${esc(url)}" target="_blank" rel="noopener">Dónde verla</a>
       <button data-a="seen" data-i="${i}">Ya la vi</button><button class="pick" data-a="pick" data-i="${i}">La veo</button></div></div></article>`;
   }).join('');
@@ -431,11 +451,11 @@ $('#q').oninput=()=>{clearTimeout(qt);const v=$('#q').value.trim();if(v.length<2
 $('#qres').onclick=e=>{const b=e.target.closest('button');if(!b)return;const id=+b.dataset.id;
   if(!C.loved.some(l=>l.id===id))C.loved.push({id,title:b.dataset.t,year:b.dataset.y});save();renderLists();$('#qres').innerHTML='';$('#q').value=''};
 
-const HINTS={genre:'Sin marcar nada uso tus géneros favoritos. Con varios marcados vale cualquiera de ellos.',
-  loved:'Parto de tus favoritas (Letterboxd y las añadidas a mano) y busco parecidas en tus plataformas.',
-  wl:'Busco en tu watchlist de Letterboxd lo que está hoy en tus plataformas. Si marcas géneros, filtro por ellos.'};
+const HINTS={genre:'Primero busco parecidas a tus favoritas dentro del género; si no llego a 3, completo con lo más visto del género. Sin marcar nada uso tus géneros favoritos.',
+  new:'Películas estrenadas en el último año, con nota de 6,5 o más, que ya están en tus plataformas. Si marcas géneros, filtro por ellos.',
+  wl:'Solo películas de tu watchlist de Letterboxd que hoy están en tus plataformas. Si marcas géneros, filtro por ellos.'};
 const setMode=m=>{mode=m;document.querySelectorAll('.modes button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m===m));
-  $('#today').classList.toggle('hide',m==='loved');$('#modeHint').textContent=HINTS[m]};
+  $('#modeHint').textContent=HINTS[m]};
 document.querySelector('.modes').onclick=e=>{const b=e.target.closest('button');if(b)setMode(b.dataset.m)};
 $('#suggest').onclick=suggest;
 $('#saveKey').onclick=()=>{C.key=$('#key').value.trim();save();$('#status').textContent='';loadMeta()};
