@@ -86,10 +86,18 @@ a{color:var(--acc)}
 .acts{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
 .acts button,.acts a{min-height:40px;padding:6px 11px;border-radius:9px;border:1.5px solid #cbb7ae;background:#fff;color:var(--dark);font-size:13px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center}
 .acts .pick{background:var(--dark);color:var(--acc);border-color:var(--dark)}
+.tk.off{opacity:.5}
+.fb{display:flex;gap:6px;margin-top:auto;padding-top:4px}
+.fb button{width:48px;height:40px;border-radius:9px;border:1.5px solid #cbb7ae;background:#fff;color:var(--dark);display:grid;place-items:center}
+.fb button.dn svg{transform:rotate(180deg)}
+.fb button.up[aria-pressed=true]{background:#1f7a4a;border-color:#1f7a4a;color:#fff}
+.fb button.dn[aria-pressed=true]{background:#b3263c;border-color:#b3263c;color:#fff}
+.fbnote{font-size:12px;color:#6b4c52;align-self:center}
 .empty{border:2px dashed var(--line);border-radius:14px;padding:28px;color:var(--ink2);text-align:center}
 </style>
 <main class="band" style="padding-top:0">
   <div class="tickets" id="tickets"><div class="empty">Elige el género de hoy y pulsa «Sugiéreme».</div></div>
+  <p class="status" style="margin-top:14px">Con el pulgar arriba o abajo en cada sugerencia, las siguientes se ajustan a ti.</p>
 </main>
 
 <style>
@@ -156,6 +164,11 @@ textarea.field{min-height:110px;font-size:13px;font-family:ui-monospace,monospac
     <ul class="list" id="loved"></ul>
   </div>
   <div class="grp">
+    <h3>Lo que he aprendido de tus valoraciones</h3>
+    <div class="lbbox" id="learn"></div>
+    <ul class="list" id="fbList"></ul>
+  </div>
+  <div class="grp">
     <h3>Historial</h3>
     <ul class="list" id="hist"></ul>
     <p class="small"><span id="seenN">0</span> películas marcadas aquí como vistas no se vuelven a sugerir. <button class="chip" id="resetSeen" style="min-height:36px;padding:4px 10px">Vaciar vistas</button></p>
@@ -185,7 +198,7 @@ const PLATS=[
   {n:'SkyShowtime',re:/^skyshowtime$/i},
   {n:'Atresplayer',re:/^atres ?player( premium)?$/i},
   {n:'RTVE Play',re:/^rtve( play)?$/i}];
-const DEF={key:'',plats:['Netflix','Prime Video','Movistar Plus+'],fav:[],ban:[],minR:'6.5',minV:'200',maxT:'0',seen:[],loved:[],hist:[],lb:null,lbThr:'4'};
+const DEF={key:'',plats:['Netflix','Prime Video','Movistar Plus+'],fav:[],ban:[],minR:'6.5',minV:'200',maxT:'0',seen:[],loved:[],hist:[],lb:null,lbThr:'4',fb:{}};
 let C={...DEF};
 try{C={...DEF,...JSON.parse(localStorage.getItem('cine.cfg')||'{}')}}catch(e){}
 delete C.providers;delete C.pnames;
@@ -311,13 +324,60 @@ async function loadMeta(){
     const [g,p]=await Promise.all([api('/genre/movie/list'),api('/watch/providers/movie',{watch_region:'ES'})]);
     GENRES=g.genres;PIDS={};
     for(const pl of PLATS)PIDS[pl.n]=p.results.filter(x=>pl.re.test(x.provider_name.trim())).map(x=>x.provider_id);
-    renderGenres();renderProvs();
+    renderGenres();renderProvs();renderLearn();
   }catch(e){$('#status').textContent=e.message}
 }
 
+/* ---------- aprendizaje (pulgares) ---------- */
+const THUMB='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10v11H3V10h4zM7 10l4-8a3 3 0 0 1 3 3v4h5.5a2 2 0 0 1 2 2.3l-1.4 8A2 2 0 0 1 18.1 21H7"/></svg>';
+const fbVals=()=>Object.entries(C.fb).map(([id,f])=>({id:+id,...f}));
+/* Peso de cada señal: elegirla con «La veo» = +2, 👍 = +1, 👎 = -1,5 (manda sobre todo lo demás) */
+const fbW=f=>f.v===-1?-1.5:(f.w?2:0)+(f.v===1?1:0);
+function affinity(){
+  const cnt={},rw={};
+  for(const f of fbVals()){
+    const w=fbW(f);if(!w)continue;
+    for(const g of f.g||[]){cnt[g]=cnt[g]||{u:0,d:0};w>0?cnt[g].u+=w:cnt[g].d-=w}
+    for(const r of f.rec||[])rw[r]=(rw[r]||0)+w;
+  }
+  const gw={};for(const g in cnt)gw[g]=(cnt[g].u-cnt[g].d)/(cnt[g].u+cnt[g].d+2);
+  return {gw,rw};
+}
+function score(m,A){
+  const g=m.genre_ids||(m.genres||[]).map(x=>x.id);
+  const gs=g.length?g.reduce((s,x)=>s+(A.gw[x]||0),0)/g.length:0;
+  return gs*1.2+Math.max(-3,Math.min(3,A.rw[m.id]||0));
+}
+const rank=list=>{const A=affinity();return list.map(m=>({m,s:Math.random()+score(m,A)})).sort((a,b)=>b.s-a.s).map(x=>x.m)};
+async function addRec(id){
+  if(!C.fb[id]||C.fb[id].rec)return;
+  try{const r=await api(`/movie/${id}/recommendations`);if(C.fb[id]){C.fb[id].rec=r.results.slice(0,20).map(x=>x.id);save()}}catch(e){}
+}
+function fbEntry(d,patch){
+  const cur=C.fb[d.id]||{v:0};
+  const f={...cur,...patch,t:d.title,y:(d.release_date||'').slice(0,4),g:(d.genres||[]).map(x=>x.id)};
+  if(!f.v&&!f.w)delete C.fb[d.id];else C.fb[d.id]=f;
+  save();renderLearn();addRec(d.id);
+}
+const setFb=(d,v)=>fbEntry(d,{v:C.fb[d.id]?.v===v?0:v});
+function renderLearn(){
+  const all=fbVals(),ups=all.filter(f=>f.v===1).length,downs=all.filter(f=>f.v===-1).length,picks=all.filter(f=>f.w).length;
+  if(!all.length){$('#learn').textContent='Todavía nada. Valora las sugerencias con el pulgar arriba o abajo.';$('#fbList').innerHTML='';return}
+  const {gw}=affinity();
+  const gl=Object.entries(gw).map(([g,w])=>({n:GENRES.find(x=>x.id===+g)?.name,w})).filter(x=>x.n);
+  const likes=gl.filter(x=>x.w>0).sort((a,b)=>b.w-a.w).slice(0,3).map(x=>x.n);
+  const dis=gl.filter(x=>x.w<0).sort((a,b)=>a.w-b.w).slice(0,3).map(x=>x.n);
+  $('#learn').innerHTML=`<b>${picks}</b> elegidas para ver (pesan el doble), <b>${ups}</b> con 👍 y <b>${downs}</b> con 👎.`+
+    (likes.length?`<br>Te tiran más: ${esc(likes.join(', '))}.`:'')+(dis.length?`<br>Te tiran menos: ${esc(dis.join(', '))}.`:'')+
+    `<div style="margin-top:8px"><button class="chip" id="fbClear" style="min-height:36px;padding:4px 12px">Borrar lo aprendido</button></div>`;
+  $('#fbList').innerHTML=all.slice(-12).reverse().map(f=>`<li><span>${[f.w?'▶':'',f.v===1?'👍':f.v===-1?'👎':''].join(' ').trim()} ${esc(f.t)} <span class="small">${esc(f.y)}</span></span><button data-id="${f.id}">Quitar</button></li>`).join('');
+}
+$('#learn').onclick=e=>{if(e.target.id==='fbClear'){C.fb={};save();renderLearn()}};
+$('#fbList').onclick=e=>{const b=e.target.closest('button');if(!b)return;delete C.fb[+b.dataset.id];save();renderLearn()};
+
 /* ---------- sugerencias ---------- */
 const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
-const okBase=m=>m&&!C.seen.includes(m.id)&&!skip.has(m.id)&&!(m.genre_ids||[]).some(g=>C.ban.includes(g))&&!seenLB(m);
+const okBase=m=>m&&!C.seen.includes(m.id)&&C.fb[m.id]?.v!==-1&&!skip.has(m.id)&&!(m.genre_ids||[]).some(g=>C.ban.includes(g))&&!seenLB(m);
 
 async function poolByGenre(){
   const gs=today.size?[...today]:C.fav;
@@ -331,12 +391,13 @@ async function poolByGenre(){
   return res.flatMap(r=>r.results);
 }
 async function poolByRecs(){
-  const seeds=shuffle([...C.loved.map(l=>({tid:l.id})),...lbFavs()]).slice(0,5);
+  const ups=fbVals().filter(f=>fbW(f)>0).map(f=>({tid:f.id,k:Math.random()*fbW(f)})).sort((a,b)=>b.k-a.k).slice(0,2);
+  const seeds=[...ups,...shuffle([...C.loved.map(l=>({tid:l.id})),...lbFavs()]).slice(0,5-ups.length)];
   if(!seeds.length)return [];
   $('#status').textContent='Buscando parecidas a tus favoritas…';
   const ids=(await Promise.all(seeds.map(s=>resolveTid(s).catch(()=>null)))).filter(Boolean);save();
   const res=await Promise.all(ids.map(id=>api(`/movie/${id}/recommendations`).catch(()=>({results:[]}))));
-  const fav=new Set([...C.loved.map(l=>l.id),...lbFavs().map(f=>f.tid).filter(Boolean)]);
+  const fav=new Set([...C.loved.map(l=>l.id),...lbFavs().map(f=>f.tid).filter(Boolean),...fbVals().map(f=>f.id)]);
   const gs=today.size?[...today]:C.fav;
   return res.flatMap(r=>r.results).filter(m=>!fav.has(m.id)&&m.vote_average>=+C.minR&&m.vote_count>=+C.minV&&(!gs.length||(m.genre_ids||[]).some(g=>gs.includes(g))));
 }
@@ -369,11 +430,11 @@ const details=id=>api('/movie/'+id,{append_to_response:'watch/providers'}).catch
 async function fromPool(pool,n=3,tag=''){
   const seen=new Set(),list=[];
   for(const m of pool)if(okBase(m)&&!seen.has(m.id)){seen.add(m.id);list.push(m)}
-  shuffle(list);
+  const ord=rank(list);
   const out=[];
-  for(let i=0;i<list.length&&out.length<n&&i<30;i+=6){
-    $('#status').textContent=`Comprobando disponibilidad… (${Math.min(i+6,list.length)} revisadas)`;
-    for(const d of await Promise.all(list.slice(i,i+6).map(m=>details(m.id)))){const o=check(d);if(o&&out.length<n){o.tag=tag;out.push(o)}}
+  for(let i=0;i<ord.length&&out.length<n&&i<30;i+=6){
+    $('#status').textContent=`Comprobando disponibilidad… (${Math.min(i+6,ord.length)} revisadas)`;
+    for(const d of await Promise.all(ord.slice(i,i+6).map(m=>details(m.id)))){const o=check(d);if(o&&out.length<n){o.tag=tag;out.push(o)}}
   }
   return out;
 }
@@ -385,7 +446,7 @@ async function fromWatchlist(){
     $('#status').textContent=`Revisando tu watchlist… (${Math.min(i+6,wl.length)} de ${wl.length})`;
     const ds=await Promise.all(wl.slice(i,i+6).map(async w=>{
       const id=await resolveTid(w).catch(()=>null);
-      return id&&!skip.has(id)&&!C.seen.includes(id)?details(id):null;
+      return id&&!skip.has(id)&&!C.seen.includes(id)&&C.fb[id]?.v!==-1?details(id):null;
     }));
     for(const d of ds){const o=check(d,true);if(o&&out.length<3){o.tag='wl';out.push(o)}}
   }
@@ -426,7 +487,8 @@ function renderTickets(list){
       <h2>${esc(d.title)}</h2>
       <div class="meta">${esc([y,dur,'★ '+(d.vote_average||0).toFixed(1)].filter(Boolean).join(' · '))}</div>
       <div class="meta">${esc((d.genres||[]).map(g=>g.name).join(', '))}</div>
-      <p class="ov">${esc(d.overview||'Sin sinopsis en español.')}</p></div>
+      <p class="ov">${esc(d.overview||'Sin sinopsis en español.')}</p>
+      <div class="fb"><button class="up" data-a="up" data-i="${i}" aria-label="Buena sugerencia" aria-pressed="${C.fb[d.id]?.v===1}">${THUMB}</button><button class="dn" data-a="down" data-i="${i}" aria-label="Mala sugerencia" aria-pressed="${C.fb[d.id]?.v===-1}">${THUMB}</button><span class="fbnote"></span></div></div>
       <div class="stub">${tag==='wl'?'<span class="pl wl">En tus pendientes</span>':tag==='rec'?'<span class="pl wl">Como tus favoritas</span>':''}${fl.map(p=>`<span class="pl">${esc(p.provider_name)}</span>`).join('')}
       <div class="acts"><a href="${esc(url)}" target="_blank" rel="noopener">Dónde verla</a>
       <button data-a="seen" data-i="${i}">Ya la vi</button><button class="pick" data-a="pick" data-i="${i}">La veo</button></div></div></article>`;
@@ -435,10 +497,21 @@ function renderTickets(list){
 $('#tickets').onclick=e=>{
   const b=e.target.closest('button[data-a]');if(!b)return;
   const {d,fl}=shown[+b.dataset.i];
+  if(b.dataset.a==='up'||b.dataset.a==='down'){
+    const v=b.dataset.a==='up'?1:-1,card=b.closest('.tk');
+    setFb(d,v);
+    const now=C.fb[d.id]?.v;
+    card.querySelector('.up').setAttribute('aria-pressed',now===1);
+    card.querySelector('.dn').setAttribute('aria-pressed',now===-1);
+    card.classList.toggle('off',now===-1);
+    card.querySelector('.fbnote').textContent=now===1?'Buscaré más como esta':now===-1?'No te la vuelvo a sugerir':'';
+    return;
+  }
   if(!C.seen.includes(d.id))C.seen.push(d.id);
   if(b.dataset.a==='pick'){
     C.hist.unshift({id:d.id,title:d.title,year:(d.release_date||'').slice(0,4),where:fl[0].provider_name,date:new Date().toLocaleDateString('es-ES')});
     C.hist=C.hist.slice(0,100);
+    fbEntry(d,{w:true});
     b.closest('.acts').innerHTML='<span class="pl">¡Que la disfrutes!</span>';
   }else b.closest('.tk').remove();
   save();renderLists();
@@ -462,10 +535,10 @@ $('#saveKey').onclick=()=>{C.key=$('#key').value.trim();save();$('#status').text
 for(const id of ['minR','minV','maxT']){$('#'+id).value=C[id];$('#'+id).onchange=e=>{C[id]=e.target.value;save()}}
 $('#resetSeen').onclick=()=>{C.seen=[];save();renderLists()};
 $('#exp').onclick=async()=>{const t=JSON.stringify(C);$('#io').value=t;try{await navigator.clipboard.writeText(t);$('#exp').textContent='Copiado'}catch(e){$('#exp').textContent='Selecciona y copia el texto'}};
-$('#imp').onclick=()=>{try{C={...DEF,...JSON.parse($('#io').value)};save();$('#key').value=C.key;buildLBW();renderLB();renderLists();loadMeta();$('#imp').textContent='Importado'}catch(e){$('#imp').textContent='Texto no válido'}};
+$('#imp').onclick=()=>{try{C={...DEF,...JSON.parse($('#io').value)};save();$('#key').value=C.key;buildLBW();renderLB();renderLists();renderLearn();loadMeta();$('#imp').textContent='Importado'}catch(e){$('#imp').textContent='Texto no válido'}};
 
 $('#key').value=C.key;
-setMode('genre');buildLBW();renderLB();renderLists();loadMeta();
+setMode('genre');buildLBW();renderLB();renderLists();renderLearn();loadMeta();
 }
 </script>
 </body>
